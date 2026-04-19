@@ -1,43 +1,62 @@
 #!/usr/bin/env bash
-# Swap setup module
+# Swap setup module — sourced by harden.sh
 
-setup_swap() {
-    log_info "Configuring swap..."
+SWAPFILE="/swapfile"
+SWAP_SIZE="2G"
 
-    if [[ "$DRY_RUN" == "true" ]]; then
-        log_dry "Would create 2G swapfile at /swapfile if none exists"
-        log_dry "Would set swappiness=10"
-        return 0
-    fi
+# Skip if swap already exists
+if swapon --show | grep -q .; then
+    ok "Swap already configured — skipping"
+    swapon --show; return
+fi
 
-    # Skip if swap already exists
-    if swapon --show | grep -q .; then
-        log_ok "Swap already configured — skipping"
-        swapon --show
-        return 0
-    fi
+# Skip on OpenVZ (swapfiles not supported)
+if [[ -f /proc/user_beancounters ]]; then
+    warn "OpenVZ container detected — swap files not supported, skipping"
+    return
+fi
 
-    local swapfile="/swapfile"
-    local size="2G"
+# Check disk space (need at least 2.5G)
+AVAILABLE_KB=$(df / --output=avail | tail -1)
+if (( AVAILABLE_KB < 2621440 )); then
+    warn "Less than 2.5G free on / — skipping swap creation"
+    return
+fi
 
-    log_info "Creating ${size} swapfile at ${swapfile}..."
-    fallocate -l "$size" "$swapfile" 2>/dev/null || dd if=/dev/zero of="$swapfile" bs=1M count=2048 status=none
-    chmod 600 "$swapfile"
-    mkswap "$swapfile" &>/dev/null
-    swapon "$swapfile"
+info "Creating ${SWAP_SIZE} swap file at ${SWAPFILE}..."
 
-    # Persist across reboots
-    if ! grep -q "$swapfile" /etc/fstab; then
-        echo "${swapfile} none swap sw 0 0" >> /etc/fstab
-    fi
+if [[ "${DRY_RUN}" == "true" ]]; then
+    dry_run_notice "Would create ${SWAP_SIZE} swapfile, set swappiness=10"
+    return
+fi
 
-    # Reduce swappiness (better for servers)
-    if grep -q "vm.swappiness" /etc/sysctl.conf; then
-        sed -i 's/vm.swappiness.*/vm.swappiness=10/' /etc/sysctl.conf
-    else
-        echo "vm.swappiness=10" >> /etc/sysctl.conf
-    fi
-    sysctl vm.swappiness=10 &>/dev/null
+# Create with fallocate (fast) or dd (fallback)
+if fallocate -l "${SWAP_SIZE}" "${SWAPFILE}" 2>/dev/null; then
+    ok "Swap file created with fallocate"
+elif dd if=/dev/zero of="${SWAPFILE}" bs=1M count=2048 status=none; then
+    ok "Swap file created with dd"
+else
+    error "Failed to create swap file"; return
+fi
 
-    log_ok "Swap created: ${size} at ${swapfile}, swappiness=10"
-}
+chmod 600 "${SWAPFILE}"
+mkswap "${SWAPFILE}" &>/dev/null
+swapon "${SWAPFILE}"
+ok "Swap enabled"
+
+grep -q "${SWAPFILE}" /etc/fstab || echo "${SWAPFILE} none swap sw 0 0" >> /etc/fstab
+ok "Swap added to /etc/fstab"
+
+# Swappiness and cache pressure
+grep -q "^vm.swappiness" /etc/sysctl.conf \
+    && sed -i "s|^vm.swappiness.*|vm.swappiness=10|" /etc/sysctl.conf \
+    || echo "vm.swappiness=10" >> /etc/sysctl.conf
+sysctl -w vm.swappiness=10 > /dev/null
+
+grep -q "^vm.vfs_cache_pressure" /etc/sysctl.conf \
+    && sed -i "s|^vm.vfs_cache_pressure.*|vm.vfs_cache_pressure=50|" /etc/sysctl.conf \
+    || echo "vm.vfs_cache_pressure=50" >> /etc/sysctl.conf
+sysctl -w vm.vfs_cache_pressure=50 > /dev/null
+
+ok "Swap: ${SWAP_SIZE}, swappiness=10, vfs_cache_pressure=50"
+free -h

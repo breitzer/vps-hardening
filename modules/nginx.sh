@@ -1,58 +1,77 @@
 #!/usr/bin/env bash
-# nginx security headers module
+# nginx hardening module — sourced by harden.sh
 
-harden_nginx() {
-    log_info "Applying nginx security hardening..."
+SECURITY_SNIPPET="/etc/nginx/snippets/security-headers.conf"
+NGINX_CONF_D="/etc/nginx/conf.d/vps-hardening.conf"
 
-    if [[ "$DRY_RUN" == "true" ]]; then
-        log_dry "Would add security headers snippet to /etc/nginx/snippets/security-headers.conf"
-        log_dry "Would disable server_tokens"
-        return 0
-    fi
-
-    if ! command -v nginx &>/dev/null; then
-        log_warn "nginx not found — skipping nginx hardening"
-        return 0
-    fi
-
-    mkdir -p /etc/nginx/snippets
-
-    cat > /etc/nginx/snippets/security-headers.conf << 'EOF'
-# Security headers — include this in your server {} blocks:
-# include snippets/security-headers.conf;
-
-server_tokens off;
-
-add_header X-Frame-Options              "SAMEORIGIN"                            always;
-add_header X-Content-Type-Options       "nosniff"                               always;
-add_header X-XSS-Protection             "1; mode=block"                         always;
-add_header Referrer-Policy              "strict-origin-when-cross-origin"       always;
-add_header Permissions-Policy          "geolocation=(), microphone=(), camera=()" always;
-add_header Strict-Transport-Security    "max-age=31536000; includeSubDomains; preload" always;
-add_header Content-Security-Policy     "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline';" always;
-
-# Hide nginx version in error pages
-more_clear_headers Server;
-EOF
-
-    # Patch nginx.conf: set server_tokens off globally
-    if grep -q "server_tokens" /etc/nginx/nginx.conf; then
-        sed -i 's/server_tokens.*/server_tokens off;/' /etc/nginx/nginx.conf
+if ! command -v nginx &>/dev/null; then
+    if [[ "${RUN_NGINX}" == "true" ]]; then
+        run_cmd apt-get install -y -q nginx; ok "nginx installed"
     else
-        sed -i '/http {/a\\tserver_tokens off;' /etc/nginx/nginx.conf
+        warn "nginx not found — skipping"; return
     fi
+fi
 
-    # Add client body limits
-    if ! grep -q "client_max_body_size" /etc/nginx/nginx.conf; then
-        sed -i '/http {/a\\tclient_max_body_size 10m;\n\tclient_body_timeout 12;\n\tclient_header_timeout 12;\n\tkeepalive_timeout 15;\n\tsend_timeout 10;' /etc/nginx/nginx.conf
-    fi
+[[ "${DRY_RUN}" != "true" ]] && mkdir -p /etc/nginx/snippets
+
+# Security headers snippet
+info "Writing security headers snippet..."
+SNIPPET=$(cat <<'EOF'
+# /etc/nginx/snippets/security-headers.conf
+# Add to server {} blocks: include snippets/security-headers.conf;
+
+add_header X-Frame-Options              "SAMEORIGIN"                              always;
+add_header X-Content-Type-Options       "nosniff"                                 always;
+add_header X-XSS-Protection             "1; mode=block"                           always;
+add_header Referrer-Policy              "strict-origin-when-cross-origin"         always;
+add_header Permissions-Policy           "camera=(), microphone=(), geolocation=()" always;
+# Uncomment HSTS only after confirming HTTPS works:
+# add_header Strict-Transport-Security  "max-age=31536000; includeSubDomains; preload" always;
+EOF
+)
+
+if [[ "${DRY_RUN}" == "true" ]]; then
+    dry_run_notice "Would write ${SECURITY_SNIPPET}"
+else
+    echo "${SNIPPET}" > "${SECURITY_SNIPPET}"
+    chmod 644 "${SECURITY_SNIPPET}"
+    ok "Security headers snippet: ${SECURITY_SNIPPET}"
+fi
+
+# Global nginx hardening
+info "Writing global nginx config..."
+GLOBAL=$(cat <<'EOF'
+# /etc/nginx/conf.d/vps-hardening.conf
+server_tokens off;
+client_max_body_size    16m;
+client_body_timeout     12s;
+client_header_timeout   12s;
+keepalive_timeout       15s;
+send_timeout            10s;
+client_body_buffer_size   16k;
+client_header_buffer_size  1k;
+large_client_header_buffers 4 8k;
+EOF
+)
+
+if [[ "${DRY_RUN}" == "true" ]]; then
+    dry_run_notice "Would write ${NGINX_CONF_D}"
+else
+    echo "${GLOBAL}" > "${NGINX_CONF_D}"
+    chmod 644 "${NGINX_CONF_D}"
 
     if nginx -t 2>/dev/null; then
         systemctl reload nginx
-        log_ok "nginx security headers configured"
-        log_ok "  Snippet: /etc/nginx/snippets/security-headers.conf"
-        log_ok "  Add to server blocks: include snippets/security-headers.conf;"
+        ok "nginx reloaded with hardened configuration"
     else
-        log_warn "nginx config test failed — check /etc/nginx/nginx.conf manually"
+        error "nginx config test failed — removing hardening files"
+        rm -f "${SECURITY_SNIPPET}" "${NGINX_CONF_D}"
+        warn "nginx is unchanged — fix config and re-run with --nginx"
+        return
     fi
-}
+fi
+
+echo ""
+info "nginx next steps:"
+echo "  1. Add to each server {} block: include snippets/security-headers.conf;"
+echo "  2. After confirming HTTPS works, uncomment HSTS in ${SECURITY_SNIPPET}"

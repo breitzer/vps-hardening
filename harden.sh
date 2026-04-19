@@ -1,166 +1,173 @@
 #!/usr/bin/env bash
 # =============================================================================
-# vps-hardening — one-script VPS security hardening
-# Supports Ubuntu 22.04 / 24.04 and Debian 12
-#
-# Author  : breitzer
-# GitHub  : https://github.com/breitzer/vps-hardening
+# vps-hardening — harden.sh
+# One-script VPS hardening for Ubuntu 22.04/24.04 and Debian 12
+# Author: breitzer | https://github.com/breitzer/vps-hardening
 # =============================================================================
+
 set -euo pipefail
 
-# ── Colors ────────────────────────────────────────────────────────────────────
-RED='\033[1;31m'; YELLOW='\033[0;33m'; GREEN='\033[0;32m'
-CYAN='\033[0;36m'; GRAY='\033[0;90m'; BOLD='\033[1m'; RESET='\033[0m'
-
-LOG_FILE="/var/log/vps-hardening.log"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LOG_FILE="/var/log/vps-hardening.log"
+MODULES_DIR="${SCRIPT_DIR}/modules"
 
-# ── Defaults ──────────────────────────────────────────────────────────────────
-DRY_RUN=false
-SKIP_SSH=false
-SKIP_FIREWALL=false
-SKIP_FAIL2BAN=false
-SKIP_SYSTEM=false
-SKIP_SWAP=false
-WITH_NGINX=false
-SKIP_PWAUTH=false
-SSH_PORT=22
-NGINX_DETECTED=false
+RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
+CYAN='\033[0;36m'; BOLD='\033[1m'; RESET='\033[0m'
 
-# ── Logging ───────────────────────────────────────────────────────────────────
-log_ok()   { echo -e "${GREEN}[OK]${RESET}   $*" | tee -a "$LOG_FILE"; }
-log_info() { echo -e "${CYAN}[INFO]${RESET} $*" | tee -a "$LOG_FILE"; }
-log_warn() { echo -e "${YELLOW}[WARN]${RESET} $*" | tee -a "$LOG_FILE"; }
-log_err()  { echo -e "${RED}[ERR]${RESET}  $*" | tee -a "$LOG_FILE" >&2; }
-log_dry()  { echo -e "${GRAY}[DRY]${RESET}  $*"; }
+SKIP_SSH=false; SKIP_FIREWALL=false; SKIP_FAIL2BAN=false
+RUN_NGINX=false; DRY_RUN=false
+export SSH_PORT=22; export NGINX_PRESENT=false; export DRY_RUN
 
-# ── Parse arguments ───────────────────────────────────────────────────────────
-usage() {
-    cat << EOF
-${BOLD}vps-hardening${RESET} — production VPS security hardening
+log()   { local ts; ts="$(date '+%Y-%m-%d %H:%M:%S')"; echo "${ts} [$1] ${*:2}" >> "${LOG_FILE}"; }
+info()  { echo -e "${CYAN}[INFO]${RESET}  $*"; log "INFO"  "$*"; }
+ok()    { echo -e "${GREEN}[OK]${RESET}    $*"; log "OK"    "$*"; }
+warn()  { echo -e "${YELLOW}[WARN]${RESET}  $*"; log "WARN"  "$*"; }
+error() { echo -e "${RED}[ERROR]${RESET} $*" >&2; log "ERROR" "$*"; }
+die()   { error "$*"; exit 1; }
+dry_run_notice() { echo -e "${YELLOW}[DRY-RUN]${RESET} $*"; log "DRY-RUN" "$*"; }
 
-${BOLD}Usage:${RESET}
-  sudo bash harden.sh [options]
-
-${BOLD}Options:${RESET}
-  --dry-run          Show what would be done without making changes
-  --skip-ssh         Skip SSH hardening
-  --skip-firewall    Skip UFW firewall setup
-  --skip-fail2ban    Skip fail2ban installation
-  --skip-system      Skip kernel/sysctl/system hardening
-  --skip-swap        Skip swap setup
-  --nginx            Also harden nginx (auto-detected if installed)
-  --ssh-port PORT    SSH port to allow in firewall (default: 22)
-  --no-pwdisable     Skip disabling password authentication
-  --help             Show this help
-
-${BOLD}Examples:${RESET}
-  sudo bash harden.sh
-  sudo bash harden.sh --dry-run
-  sudo bash harden.sh --skip-swap --nginx
-  sudo bash harden.sh --ssh-port 2222
-EOF
-    exit 0
+run_cmd() {
+    if [[ "${DRY_RUN}" == "true" ]]; then
+        dry_run_notice "Would run: $*"
+    else
+        "$@"
+    fi
 }
 
-while [[ $# -gt 0 ]]; do
-    case $1 in
-        --dry-run)       DRY_RUN=true       ;;
-        --skip-ssh)      SKIP_SSH=true      ;;
-        --skip-firewall) SKIP_FIREWALL=true ;;
-        --skip-fail2ban) SKIP_FAIL2BAN=true ;;
-        --skip-system)   SKIP_SYSTEM=true   ;;
-        --skip-swap)     SKIP_SWAP=true     ;;
-        --nginx)         WITH_NGINX=true    ;;
-        --no-pwdisable)  SKIP_PWAUTH=true   ;;
-        --ssh-port)      SSH_PORT="$2"; shift ;;
-        --help|-h)       usage ;;
-        *) log_err "Unknown option: $1"; usage ;;
-    esac
-    shift
-done
+usage() {
+    cat <<EOF
+${BOLD}vps-hardening${RESET} — harden a fresh Ubuntu 22.04/24.04 or Debian 12 VPS
 
-# ── Checks ────────────────────────────────────────────────────────────────────
-[[ "$EUID" -ne 0 ]] && { log_err "Run as root: sudo bash harden.sh"; exit 1; }
+${BOLD}USAGE${RESET}
+    sudo bash harden.sh [OPTIONS]
 
-# Detect OS
-if [[ -f /etc/os-release ]]; then
-    source /etc/os-release
-    OS_ID="$ID"
-    OS_VERSION="$VERSION_ID"
-else
-    log_err "Cannot detect OS. Only Ubuntu/Debian supported."
-    exit 1
-fi
+${BOLD}OPTIONS${RESET}
+    --skip-ssh          Skip SSH hardening module
+    --skip-firewall     Skip UFW firewall module
+    --skip-fail2ban     Skip fail2ban module
+    --nginx             Force-run nginx hardening (auto-detected if nginx present)
+    --dry-run           Show what would be done without making any changes
+    -h, --help          Show this help message
 
-if [[ ! "$OS_ID" =~ ^(ubuntu|debian)$ ]]; then
-    log_err "Unsupported OS: $OS_ID. Only Ubuntu and Debian are supported."
-    exit 1
-fi
+${BOLD}EXAMPLES${RESET}
+    sudo bash harden.sh
+    sudo bash harden.sh --dry-run
+    sudo bash harden.sh --skip-ssh --nginx
+EOF
+}
 
-# Detect nginx
-command -v nginx &>/dev/null && NGINX_DETECTED=true
-[[ "$WITH_NGINX" == "true" ]] && NGINX_DETECTED=true
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --skip-ssh)       SKIP_SSH=true ;;
+            --skip-firewall)  SKIP_FIREWALL=true ;;
+            --skip-fail2ban)  SKIP_FAIL2BAN=true ;;
+            --nginx)          RUN_NGINX=true ;;
+            --dry-run)        DRY_RUN=true ;;
+            -h|--help)        usage; exit 0 ;;
+            *)                die "Unknown option: $1. Use --help for usage." ;;
+        esac
+        shift
+    done
+    export DRY_RUN SKIP_SSH SKIP_FIREWALL SKIP_FAIL2BAN RUN_NGINX
+}
 
-# ── Load modules ──────────────────────────────────────────────────────────────
-for module in ssh firewall fail2ban system nginx swap; do
+check_root() {
+    [[ "${EUID}" -ne 0 ]] && die "Run as root: sudo bash harden.sh"
+    ok "Running as root"
+}
+
+detect_os() {
+    [[ ! -f /etc/os-release ]] && die "Cannot detect OS: /etc/os-release not found"
     # shellcheck source=/dev/null
-    source "${SCRIPT_DIR}/modules/${module}.sh"
-done
+    source /etc/os-release
+    OS_ID="${ID:-unknown}"; OS_VERSION_ID="${VERSION_ID:-unknown}"; OS_PRETTY="${PRETTY_NAME:-${ID} ${VERSION_ID}}"
+    case "${OS_ID}" in
+        ubuntu) ok "Detected OS: ${OS_PRETTY}" ;;
+        debian) ok "Detected OS: ${OS_PRETTY}" ;;
+        *) die "Unsupported OS: ${OS_PRETTY}. Supported: Ubuntu 22.04/24.04, Debian 12." ;;
+    esac
+    export OS_ID OS_VERSION_ID OS_PRETTY
+}
 
-# ── Banner ────────────────────────────────────────────────────────────────────
-mkdir -p "$(dirname "$LOG_FILE")"
-touch "$LOG_FILE"
+setup_logging() {
+    touch "${LOG_FILE}" 2>/dev/null || { LOG_FILE="/tmp/vps-hardening.log"; touch "${LOG_FILE}"; }
+    chmod 600 "${LOG_FILE}"
+    log "INFO" "============================================================"
+    log "INFO" "vps-hardening started on $(hostname) (${OS_PRETTY})"
+    log "INFO" "============================================================"
+}
 
-echo ""
-echo -e "${BOLD}════════════════════════════════════════════${RESET}"
-echo -e "${BOLD}  VPS Hardening Script${RESET}"
-echo -e "${BOLD}════════════════════════════════════════════${RESET}"
-echo -e "  OS      : ${OS_ID} ${OS_VERSION}"
-echo -e "  SSH Port: ${SSH_PORT}"
-echo -e "  nginx   : ${NGINX_DETECTED}"
-echo -e "  Dry run : ${DRY_RUN}"
-echo -e "  Log     : ${LOG_FILE}"
-echo ""
+detect_nginx() {
+    if command -v nginx &>/dev/null; then
+        NGINX_PRESENT=true; ok "Nginx detected: $(nginx -v 2>&1)"
+    else
+        NGINX_PRESENT=false; info "Nginx not detected"
+    fi
+    export NGINX_PRESENT
+}
 
-if [[ "$DRY_RUN" == "true" ]]; then
-    echo -e "${YELLOW}  DRY RUN MODE — no changes will be made${RESET}"
+run_module() {
+    local name="$1"
+    local module_file="${MODULES_DIR}/${name}.sh"
+    [[ ! -f "${module_file}" ]] && { warn "Module not found: ${module_file} — skipping"; return; }
     echo ""
-fi
+    echo -e "${BOLD}${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}"
+    echo -e "${BOLD}  Module: ${name}${RESET}"
+    echo -e "${BOLD}${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}"
+    # shellcheck source=/dev/null
+    source "${module_file}"
+}
 
-START=$(date +%s)
+print_summary() {
+    echo ""
+    echo -e "${BOLD}${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}"
+    echo -e "${BOLD}${GREEN}  Hardening Complete${RESET}"
+    echo -e "${BOLD}${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}"
+    echo ""
+    echo -e "  Log file : ${LOG_FILE}"
+    echo -e "  SSH port : ${SSH_PORT}"
+    echo ""
+    echo -e "${YELLOW}  Next steps:${RESET}"
+    echo -e "  1. Open a NEW terminal and verify SSH login on port ${SSH_PORT} (keep this session open!)"
+    echo -e "  2. Run: ufw status && fail2ban-client status"
+    echo -e "  3. Review: cat ${LOG_FILE}"
+    echo -e "  4. Reboot to apply all kernel parameter changes"
+    [[ "${NGINX_PRESENT}" == "true" ]] && \
+    echo -e "  5. Add to nginx server blocks: include snippets/security-headers.conf;"
+    echo ""
+    [[ "${DRY_RUN}" == "true" ]] && echo -e "${YELLOW}  [DRY-RUN] No changes were made.${RESET}\n"
+    log "INFO" "Hardening complete. SSH_PORT=${SSH_PORT}"
+}
 
-# ── Run modules ───────────────────────────────────────────────────────────────
-[[ "$SKIP_SWAP"     != "true" ]] && setup_swap
-[[ "$SKIP_SYSTEM"   != "true" ]] && harden_system
-[[ "$SKIP_FIREWALL" != "true" ]] && harden_firewall
-[[ "$SKIP_FAIL2BAN" != "true" ]] && harden_fail2ban
-[[ "$SKIP_SSH"      != "true" ]] && harden_ssh
-[[ "$NGINX_DETECTED" == "true" ]] && harden_nginx
+main() {
+    parse_args "$@"
+    echo ""
+    echo -e "${BOLD}${CYAN}╔════════════════════════════════════════════════════╗${RESET}"
+    echo -e "${BOLD}${CYAN}║           vps-hardening  by breitzer              ║${RESET}"
+    echo -e "${BOLD}${CYAN}╚════════════════════════════════════════════════════╝${RESET}"
+    echo ""
+    [[ "${DRY_RUN}" == "true" ]] && echo -e "${YELLOW}  DRY-RUN MODE — no changes will be made${RESET}\n"
 
-# ── Summary ───────────────────────────────────────────────────────────────────
-END=$(date +%s)
-ELAPSED=$((END - START))
+    check_root
+    detect_os
+    setup_logging
+    detect_nginx
 
-echo ""
-echo -e "${BOLD}════════════════════════════════════════════${RESET}"
-echo -e "${GREEN}${BOLD}  Hardening complete in ${ELAPSED}s${RESET}"
-echo -e "${BOLD}════════════════════════════════════════════${RESET}"
-echo ""
-echo -e "${BOLD}  What was applied:${RESET}"
-[[ "$SKIP_SWAP"     != "true" ]] && echo -e "  ${GREEN}✓${RESET} Swap (2G, swappiness=10)"
-[[ "$SKIP_SYSTEM"   != "true" ]] && echo -e "  ${GREEN}✓${RESET} Kernel parameters (sysctl)"
-[[ "$SKIP_SYSTEM"   != "true" ]] && echo -e "  ${GREEN}✓${RESET} Automatic security updates"
-[[ "$SKIP_FIREWALL" != "true" ]] && echo -e "  ${GREEN}✓${RESET} UFW firewall (allow SSH:${SSH_PORT}, 80, 443)"
-[[ "$SKIP_FAIL2BAN" != "true" ]] && echo -e "  ${GREEN}✓${RESET} fail2ban (SSH + recidive jails)"
-[[ "$SKIP_SSH"      != "true" ]] && echo -e "  ${GREEN}✓${RESET} SSH hardening"
-[[ "$NGINX_DETECTED" == "true" ]] && echo -e "  ${GREEN}✓${RESET} nginx security headers"
-echo ""
-echo -e "${BOLD}  Next steps:${RESET}"
-echo -e "  1. Verify SSH still works in a new terminal before closing this one"
-echo -e "  2. Check UFW status: ${CYAN}ufw status${RESET}"
-echo -e "  3. Check fail2ban:   ${CYAN}fail2ban-client status${RESET}"
-echo -e "  4. Full log:         ${CYAN}cat ${LOG_FILE}${RESET}"
-[[ "$NGINX_DETECTED" == "true" ]] && \
-echo -e "  5. Add to nginx server blocks: ${CYAN}include snippets/security-headers.conf;${RESET}"
-echo ""
+    run_module "system"
+    run_module "swap"
+
+    [[ "${SKIP_SSH}"      == "true" ]] && warn "Skipping SSH module (--skip-ssh)"      || run_module "ssh"
+    [[ "${SKIP_FIREWALL}" == "true" ]] && warn "Skipping firewall (--skip-firewall)"   || run_module "firewall"
+    [[ "${SKIP_FAIL2BAN}" == "true" ]] && warn "Skipping fail2ban (--skip-fail2ban)"  || run_module "fail2ban"
+
+    if [[ "${NGINX_PRESENT}" == "true" || "${RUN_NGINX}" == "true" ]]; then
+        run_module "nginx"
+    else
+        info "Skipping nginx module (use --nginx to force)"
+    fi
+
+    print_summary
+}
+
+main "$@"

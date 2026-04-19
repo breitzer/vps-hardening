@@ -1,125 +1,153 @@
 #!/usr/bin/env bash
-# System-level hardening module
+# System hardening module — sourced by harden.sh
 
-harden_system() {
-    log_info "Applying system hardening..."
+SYSCTL_CONF="/etc/sysctl.d/99-vps-hardening.conf"
 
-    if [[ "$DRY_RUN" == "true" ]]; then
-        log_dry "Would configure sysctl kernel parameters"
-        log_dry "Would set up unattended security updates"
-        log_dry "Would disable unused services (avahi, cups, bluetooth)"
-        log_dry "Would harden file permissions on /etc/passwd, /etc/shadow"
-        return 0
-    fi
+info "Applying kernel hardening parameters..."
 
-    # ── Kernel hardening via sysctl ──────────────────────────────────────────
-    cat > /etc/sysctl.d/99-hardening.conf << 'EOF'
-# IP Spoofing protection
-net.ipv4.conf.all.rp_filter = 1
-net.ipv4.conf.default.rp_filter = 1
+SYSCTL_CONTENT=$(cat <<'EOF'
+# /etc/sysctl.d/99-vps-hardening.conf — applied by vps-hardening
 
 # SYN flood protection
 net.ipv4.tcp_syncookies = 1
-net.ipv4.tcp_max_syn_backlog = 2048
-net.ipv4.tcp_synack_retries = 2
 
-# Disable ICMP redirects
-net.ipv4.conf.all.send_redirects = 0
-net.ipv4.conf.all.accept_redirects = 0
-net.ipv4.conf.default.accept_redirects = 0
-net.ipv6.conf.all.accept_redirects = 0
-net.ipv6.conf.default.accept_redirects = 0
+# ICMP broadcast and bogus error responses
+net.ipv4.icmp_echo_ignore_broadcasts = 1
+net.ipv4.icmp_ignore_bogus_error_responses = 1
+
+# Reverse path filtering (anti-spoofing)
+net.ipv4.conf.all.rp_filter = 1
+net.ipv4.conf.default.rp_filter = 1
 
 # Disable source routing
 net.ipv4.conf.all.accept_source_route = 0
 net.ipv4.conf.default.accept_source_route = 0
 net.ipv6.conf.all.accept_source_route = 0
 
-# Ignore ICMP broadcast requests
-net.ipv4.icmp_echo_ignore_broadcasts = 1
+# Disable ICMP redirects
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv6.conf.all.accept_redirects = 0
+net.ipv6.conf.default.accept_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
 
-# Ignore bogus ICMP error responses
-net.ipv4.icmp_ignore_bogus_error_responses = 1
-
-# Log martians
+# Log martian packets
 net.ipv4.conf.all.log_martians = 1
 
-# ASLR
+# TIME_WAIT DoS protection
+net.ipv4.tcp_max_tw_buckets = 2000000
+
+# Idle connection cleanup
+net.ipv4.tcp_keepalive_time = 300
+net.ipv4.tcp_keepalive_probes = 5
+net.ipv4.tcp_keepalive_intvl = 15
+net.ipv4.tcp_fin_timeout = 15
+
+# ASLR — full randomization
 kernel.randomize_va_space = 2
 
-# Restrict core dumps
-fs.suid_dumpable = 0
-kernel.core_uses_pid = 1
+# Restrict /proc kernel pointers to root
+kernel.kptr_restrict = 2
 
-# Protect symlinks and hardlinks
-fs.protected_symlinks = 1
-fs.protected_hardlinks = 1
-
-# Restrict dmesg
+# Restrict dmesg to root
 kernel.dmesg_restrict = 1
 
-# Restrict ptrace
-kernel.yama.ptrace_scope = 1
-
-# Disable magic sysrq
+# Disable SysRq
 kernel.sysrq = 0
 
-# IPv6 — disable if not needed (comment out to keep IPv6)
-# net.ipv6.conf.all.disable_ipv6 = 1
+# Restrict ptrace (prevents process injection attacks)
+kernel.yama.ptrace_scope = 1
+
+# Filesystem hardening
+fs.protected_hardlinks = 1
+fs.protected_symlinks = 1
+
+# No core dumps from SUID programs
+fs.suid_dumpable = 0
+
+# Ephemeral port range
+net.ipv4.ip_local_port_range = 1024 65535
 EOF
+)
 
-    sysctl -p /etc/sysctl.d/99-hardening.conf &>/dev/null
-    log_ok "Kernel parameters applied (sysctl)"
+if [[ "${DRY_RUN}" == "true" ]]; then
+    dry_run_notice "Would write ${SYSCTL_CONF} and apply sysctl --system"
+else
+    echo "${SYSCTL_CONTENT}" > "${SYSCTL_CONF}"
+    chmod 644 "${SYSCTL_CONF}"
+    sysctl --system > /dev/null 2>&1
+    ok "Kernel parameters applied from ${SYSCTL_CONF}"
+fi
 
-    # ── Unattended security upgrades ─────────────────────────────────────────
-    apt-get install -y -q unattended-upgrades apt-listchanges
-    cat > /etc/apt/apt.conf.d/50unattended-upgrades << 'EOF'
-Unattended-Upgrade::Allowed-Origins {
-    "${distro_id}:${distro_codename}-security";
-    "${distro_id}ESMApps:${distro_codename}-apps-security";
-    "${distro_id}ESM:${distro_codename}-infra-security";
-};
-Unattended-Upgrade::AutoFixInterruptedDpkg "true";
-Unattended-Upgrade::MinimalSteps "true";
-Unattended-Upgrade::Remove-Unused-Dependencies "true";
-Unattended-Upgrade::Automatic-Reboot "false";
-Unattended-Upgrade::Mail "root";
-EOF
-
-    cat > /etc/apt/apt.conf.d/20auto-upgrades << 'EOF'
-APT::Periodic::Update-Package-Lists "1";
-APT::Periodic::Download-Upgradeable-Packages "1";
-APT::Periodic::AutocleanInterval "7";
-APT::Periodic::Unattended-Upgrade "1";
-EOF
-
-    systemctl enable unattended-upgrades &>/dev/null
-    log_ok "Automatic security updates enabled"
-
-    # ── Disable unused services ───────────────────────────────────────────────
-    local services=("avahi-daemon" "cups" "cups-browsed" "bluetooth" "hciuart")
-    for svc in "${services[@]}"; do
-        if systemctl is-active --quiet "$svc" 2>/dev/null; then
-            systemctl stop "$svc"
-            systemctl disable "$svc" &>/dev/null
-            log_ok "Disabled: $svc"
+# Disable unused services
+info "Disabling unused services..."
+for svc in avahi-daemon cups bluetooth; do
+    if systemctl list-unit-files --quiet "${svc}.service" 2>/dev/null | grep -q "${svc}"; then
+        if [[ "${DRY_RUN}" == "true" ]]; then
+            dry_run_notice "Would disable: ${svc}"
+        else
+            systemctl stop "${svc}" 2>/dev/null || true
+            systemctl disable "${svc}" 2>/dev/null || true
+            ok "Disabled: ${svc}"
         fi
-    done
-
-    # ── File permissions ──────────────────────────────────────────────────────
-    chmod 644 /etc/passwd
-    chmod 640 /etc/shadow
-    chmod 644 /etc/group
-    chmod 640 /etc/gshadow
-    chmod 600 /etc/crontab
-    chmod 700 /etc/cron.d /etc/cron.daily /etc/cron.hourly /etc/cron.weekly /etc/cron.monthly 2>/dev/null
-    log_ok "File permissions hardened"
-
-    # ── Disable USB storage (optional) ────────────────────────────────────────
-    if [[ ! -f /etc/modprobe.d/usb-storage.conf ]]; then
-        echo "install usb-storage /bin/false" > /etc/modprobe.d/usb-storage.conf
-        log_ok "USB storage disabled"
     fi
+done
 
-    log_ok "System hardening complete"
-}
+# Unattended upgrades
+info "Configuring automatic security updates..."
+if ! dpkg -l unattended-upgrades &>/dev/null 2>&1; then
+    run_cmd apt-get install -y -q unattended-upgrades apt-listchanges
+fi
+if [[ "${DRY_RUN}" != "true" ]]; then
+    cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::AutocleanInterval "7";
+EOF
+    ok "Automatic security updates enabled (daily)"
+fi
+
+# File permissions
+info "Hardening sensitive file permissions..."
+declare -A FILE_PERMS=(
+    ["/etc/passwd"]="644" ["/etc/shadow"]="640" ["/etc/group"]="644"
+    ["/etc/gshadow"]="640" ["/etc/crontab"]="600" ["/etc/cron.d"]="700"
+    ["/etc/cron.daily"]="700" ["/etc/cron.weekly"]="700"
+    ["/etc/cron.monthly"]="700" ["/etc/sudoers"]="440"
+)
+for file in "${!FILE_PERMS[@]}"; do
+    perm="${FILE_PERMS[$file]}"
+    if [[ -e "${file}" ]]; then
+        if [[ "${DRY_RUN}" == "true" ]]; then
+            dry_run_notice "chmod ${perm} ${file}"
+        else
+            chmod "${perm}" "${file}" 2>/dev/null && ok "chmod ${perm} ${file}" || warn "Could not chmod ${perm} ${file}"
+        fi
+    fi
+done
+[[ "${DRY_RUN}" != "true" ]] && getent group shadow &>/dev/null && chown root:shadow /etc/shadow /etc/gshadow 2>/dev/null || true
+
+# Disable core dumps
+if [[ "${DRY_RUN}" == "true" ]]; then
+    dry_run_notice "Would disable core dumps via limits.d"
+else
+    cat > /etc/security/limits.d/99-vps-hardening.conf <<'EOF'
+* soft core 0
+* hard core 0
+EOF
+    ok "Core dumps disabled"
+fi
+
+# Secure shared memory
+if ! grep -q "/run/shm" /etc/fstab 2>/dev/null; then
+    if [[ "${DRY_RUN}" == "true" ]]; then
+        dry_run_notice "Would add noexec,nosuid,nodev mount for /run/shm"
+    else
+        echo "tmpfs /run/shm tmpfs defaults,noexec,nosuid,nodev 0 0" >> /etc/fstab
+        ok "Shared memory (/run/shm) secured with noexec,nosuid,nodev"
+    fi
+fi
+
+run_cmd apt-get update -qq
+ok "System hardening complete"
